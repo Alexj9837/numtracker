@@ -19,16 +19,27 @@ use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::Resource;
 use opentelemetry_semantic_conventions::resource::{SERVICE_NAME, SERVICE_VERSION};
 use opentelemetry_semantic_conventions::SCHEMA_URL;
-use tracing::{Level, Subscriber};
+use tracing::{error, warn, Level, Subscriber};
+use tracing_gelf::Logger;
 use tracing_opentelemetry::OpenTelemetryLayer;
-use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::filter::{FilterFn, LevelFilter};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{EnvFilter, Layer};
 use url::Url;
 
-use crate::cli::TracingOptions;
+use crate::cli::{GraylogOptions, TracingOptions};
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoggingError {
+    #[error("Exporter build error: {0}")]
+    Exporter(#[from] ExporterBuildError),
+    #[error("Graylog error: {0}")]
+    Graylog(#[from] std::io::Error),
+    #[error("Graylog configuration error: {0}")]
+    Config(String),
+}
 
 fn resource() -> Resource {
     Resource::builder()
@@ -77,10 +88,57 @@ where
     }
 }
 
-pub fn init(logging: Option<Level>, tracing: &TracingOptions) -> Result<(), ExporterBuildError> {
+fn init_graylog<S>(opts: &GraylogOptions) -> Result<Option<impl Layer<S>>, LoggingError>
+where
+    S: Subscriber + for<'s> LookupSpan<'s>,
+{
+    if let Some(address) = opts.address().map_err(LoggingError::Config)? {
+        let level = opts.logging_level;
+
+        match Logger::builder().connect_tcp(address) {
+            Ok((logger, mut handle)) => {
+                tokio::spawn(async move {
+                    loop {
+                        let errors = handle.connect().await;
+                        if errors.0.is_empty() {
+                            error!(
+                                "Graylog DNS lookup failed for {:?} - no addresses resolved",
+                                handle.address()
+                            );
+                            break;
+                        } else {
+                            for (addr, err) in &errors.0 {
+                                warn!("Graylog connection to {addr} failed: {err} - reconnecting");
+                            }
+                        }
+                    }
+                });
+                Ok(Some(
+                    logger
+                        .with_filter(LevelFilter::from_level(level))
+                        .with_filter(FilterFn::new(|m| {
+                            m.target().starts_with(env!("CARGO_PKG_NAME"))
+                        })),
+                ))
+            }
+            Err(e) => {
+                eprintln!("Couldn't create graylog logger: {e}");
+                Ok(None)
+            }
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn init(
+    logging: Option<Level>,
+    tracing: &TracingOptions,
+    graylog: &GraylogOptions,
+) -> Result<(), LoggingError> {
     let log_layer = init_stdout(logging);
     let trace_layer = init_tracing(tracing.tracing_url(), tracing.level())?;
-
+    let graylog_layer = init_graylog(graylog)?;
     // Whatever level is set for logging/tracing, ignore the noise from the low-level libraries
     let filter = EnvFilter::new("trace") // let everything through
         .add_directive("h2=info".parse().expect("Static string is valid")) // except http,
@@ -91,6 +149,54 @@ pub fn init(logging: Option<Level>, tracing: &TracingOptions) -> Result<(), Expo
         .with(filter)
         .with(trace_layer)
         .with(log_layer)
+        .with(graylog_layer)
         .init();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use tracing::Level;
+    use tracing_subscriber::Registry;
+
+    use super::init_graylog;
+    use crate::cli::GraylogOptions;
+
+    #[test]
+    fn no_graylog_endpoint_returns_none() {
+        let opts = GraylogOptions {
+            graylog_url: None,
+            logging_level: Level::INFO,
+        };
+        let result = init_graylog::<Registry>(&opts);
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn graylog_url_without_port_is_an_error() {
+        let opts = GraylogOptions {
+            graylog_url: Some("tcp://graylog.example.com".parse().expect("valid url")),
+            logging_level: Level::INFO,
+        };
+        let result = init_graylog::<Registry>(&opts);
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn graylog_with_endpoint_returns_layer() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local port");
+        let port = listener.local_addr().expect("local addr").port();
+        let opts = GraylogOptions {
+            graylog_url: Some(
+                format!("tcp://127.0.0.1:{port}")
+                    .parse()
+                    .expect("valid url"),
+            ),
+            logging_level: Level::INFO,
+        };
+        let result = init_graylog::<Registry>(&opts);
+        assert!(matches!(result, Ok(Some(_))));
+    }
 }
